@@ -25,8 +25,8 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const origin = `http://127.0.0.1:${server.address().port}`
 const browser = await chromium.launch({headless:true, executablePath:process.env.HOSTED_BROWSER_EXECUTABLE || undefined})
 const cases = [
-  {name:'app-prism', displayName:'Prism', clientId:'prism-wechat-pilot', redirect:'https://prism.superchat.help/api/identity/callback'},
-  {name:'app-docmost', displayName:'Xenzify 知识库', clientId:'docmost-book', redirect:'https://book.superchat.help/api/identity/callback'},
+  {name:'app-prism', displayName:'Prism', clientId:'prism-wechat-pilot', redirect:'https://prism.dev.xenzify.com/api/identity/callback'},
+  {name:'app-docmost', displayName:'Xenzify 知识库', clientId:'docmost-book', redirect:'https://book.dev.xenzify.com/api/identity/callback'},
 ]
 try {
   for (const [index, item] of cases.entries()) {
