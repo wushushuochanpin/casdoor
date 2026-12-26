@@ -1,0 +1,14 @@
+{
+  "strongAdmin": {
+    "zh": "请使用具备相应权限的认证中心管理员账号登录，再重新读取。",
+    "en": "Sign in with a center administrator account that has the required permissions, then refresh."
+  },
+  "adminMfa": {
+    "zh": "此设置只适用于当前应用。认证中心和其他应用按各自的登录策略验证。",
+    "en": "This setting applies only to the current application. The identity center and other applications use their own sign-in policies."
+  },
+  "centerAdminMfaLocked": {
+    "zh": "认证中心已启用管理员强制验证，管理员账号不能关闭多因素认证。",
+    "en": "The identity center requires administrator verification. Multi-factor authentication cannot be disabled for administrators."
+  }
+}
