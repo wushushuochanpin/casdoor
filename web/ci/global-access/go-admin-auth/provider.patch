@@ -1,0 +1,881 @@
+diff --git a/controllers/account.go b/controllers/account.go
+index 6241324..d063e52 100644
+--- a/controllers/account.go
++++ b/controllers/account.go
+@@ -728,6 +728,10 @@ func (c *ApiController) GetAccount() {
+ 		return
+ 	}
+ 	centerStrongAuth := c.centerAdminStrongAuthForAccount(user)
++	var centerAdminAuth *object.CenterAdminAuth
++	if user.Owner == object.CenterAdminIdentityOrganization {
++		centerAdminAuth, centerStrongAuth = c.adminAuthorization(user, centerStrongAuth)
++	}
+ 	tenantManagementAuth := c.tenantManagementAuthForAccount(user)
+ 
+ 	managedAccounts := c.Ctx.Input.Query("managedAccounts")
+@@ -799,6 +803,7 @@ func (c *ApiController) GetAccount() {
+ 	if u != nil {
+ 		copyUser := *u
+ 		copyUser.CenterAdminStrongAuth = centerStrongAuth
++		copyUser.CenterAdminAuth = centerAdminAuth
+ 		copyUser.TenantManagementAuth = tenantManagementAuth
+ 		responseUser = &copyUser
+ 	}
+diff --git a/controllers/auth.go b/controllers/auth.go
+index bcaedbc..ac14be6 100644
+--- a/controllers/auth.go
++++ b/controllers/auth.go
+@@ -880,7 +880,7 @@ func (c *ApiController) Login() {
+ 	c.Ctx.Input.SetParam("idcStrongAuthTime", "")
+ 	c.Ctx.Input.SetParam("idcCenterStrongAuthAt", "")
+ 	c.Ctx.Input.SetParam("idcCenterStrongAuthApplication", "")
+-	centerAdminLogin := c.Ctx.Input.Query("idcCenterAdmin") == "1"
++	centerAdminLogin := c.Ctx.Input.Query("idcCenterAdmin") == "1" && object.CenterAdminLoginEnabled()
+ 	var centerAdminApplication *object.Application
+ 	var centerAdminOrganization *object.Organization
+ 	if centerAdminLogin {
+@@ -910,6 +910,7 @@ func (c *ApiController) Login() {
+ 		c.DelSession(object.CenterAdminPasswordAttemptSessionKey)
+ 	}
+ 	verifiedLocalPassword := false
++	nativeLocalPassword := false
+ 	wechatSession := c.Ctx.Input.CruSession.SessionID(context.Background())
+ 	wechatSerial, _ := c.GetSession("idcWechatPending").(string)
+ 	if authForm.Username != "" || authForm.Provider != "" || authForm.SigninMethod == "Magic link" || (authForm.Passcode == "" && authForm.RecoveryCode == "") {
+@@ -922,6 +923,7 @@ func (c *ApiController) Login() {
+ 		}
+ 	}
+ 	if authForm.Username != "" || authForm.Provider != "" || authForm.SigninMethod == "Magic link" {
++		c.DelSession(nativeAdminAttemptKey)
+ 		c.DelSession("idcEmailForceMfa")
+ 		c.DelSession("idcBindingForceTotp")
+ 		c.DelSession("idcPasswordAttempt")
+@@ -1162,6 +1164,9 @@ func (c *ApiController) Login() {
+ 				user, err = object.CheckUserPassword(authForm.Organization, lookupUsername, password, c.GetAcceptLanguage(), enableCaptcha, isSigninViaLdap, isPasswordWithLdapEnabled)
+ 			}
+ 			verifiedLocalPassword = err == nil && user != nil && !isSigninViaLdap && !isPasswordWithLdapEnabled
++			// "Password / All" permits LDAP, but CheckUserPassword uses the local
++			// verifier for an account without an LDAP binding (object/check.go).
++			nativeLocalPassword = err == nil && user != nil && !isSigninViaLdap && user.Ldap == "" && password != ""
+ 		}
+ 
+ 		if err != nil {
+@@ -1198,7 +1203,8 @@ func (c *ApiController) Login() {
+ 				c.ResponseError("Center administrator login required")
+ 				return
+ 			}
+-			if !centerAdminLogin && verifiedLocalPassword && object.IsSuperchatStrongClient(application.ClientId) {
++			nativeLogin := nativeAccountLogin(application, &authForm) && c.GetSession("idcEmailForceMfa") != true
++			if !nativeLogin && !centerAdminLogin && verifiedLocalPassword && object.IsSuperchatStrongClient(application.ClientId) {
+ 				attempt := object.SuperchatPasswordAttempt{User: user.GetId(), Application: application.Name, Client: application.ClientId, PasswordAt: time.Now().Unix()}
+ 				data, _ := json.Marshal(attempt)
+ 				c.SetSession("idcPasswordAttempt", string(data))
+@@ -1236,11 +1242,19 @@ func (c *ApiController) Login() {
+ 			if verifiedLocalPassword && authForm.Type == "code" {
+ 				device, days = c.recognizeWorkbench(application, user, "pwd")
+ 			}
+-			if device.Time() == 0 && checkMfaEnable(c, user, organization, verificationType, application, days) {
++			var nativeAttempt *nativeAdminAttempt
++			if nativeLogin {
++				ownPassword := nativeLocalPassword && authForm.SigninMethod == "Password" && organization != nil && organization.MasterPassword == ""
++				nativeAttempt = c.startNativeAdmin(application, user, &authForm, ownPassword)
++				if c.checkNativeLoginMfa(user, organization, verificationType, nativeAttempt) {
++					return
++				}
++			} else if device.Time() == 0 && checkMfaEnable(c, user, organization, verificationType, application, days) {
+ 				return
+ 			}
+ 
+ 			resp = c.handleLoggedInWithWechat(application, user, &authForm, object.WechatAssurance{}, device)
++			c.finishNativeAdmin(nativeAttempt, application, user, resp, false)
+ 
+ 			c.Ctx.Input.SetParam("recordUserId", user.GetId())
+ 		}
+@@ -1464,11 +1478,18 @@ func (c *ApiController) Login() {
+ 						object.WechatLogins.Reset(wechatSession)
+ 					}
+ 				}
+-				if device.Time() == 0 && checkMfaEnable(c, user, organization, verificationType, application, days) {
++				var nativeAttempt *nativeAdminAttempt
++				if nativeAccountLogin(application, &authForm) && !wechatLogin && c.GetSession("idcEmailForceMfa") != true {
++					nativeAttempt = c.startNativeAdmin(application, user, &authForm, false)
++					if c.checkNativeLoginMfa(user, organization, verificationType, nativeAttempt) {
++						return
++					}
++				} else if device.Time() == 0 && checkMfaEnable(c, user, organization, verificationType, application, days) {
+ 					return
+ 				}
+ 
+ 				resp = c.handleLoggedInWithWechat(application, user, &authForm, object.WechatAssurance{}, device)
++				c.finishNativeAdmin(nativeAttempt, application, user, resp, false)
+ 				c.idcBindingFinish(user, application, false, resp)
+ 
+ 				c.Ctx.Input.SetParam("recordUserId", user.GetId())
+@@ -1782,6 +1803,8 @@ func (c *ApiController) Login() {
+ 			c.ResponseError("Authenticator verification required")
+ 			return
+ 		}
++		nativeAttempt := c.pendingNativeAdmin(application, user, &authForm)
++		nativeTotp := false
+ 		if authForm.Passcode != "" {
+ 			if authForm.MfaType == c.GetSession("verificationCodeType") {
+ 				c.ResponseError("Invalid multi-factor authentication type")
+@@ -1800,6 +1823,7 @@ func (c *ApiController) Login() {
+ 			}
+ 
+ 			centerAdminTotpVerified, verifyErr := c.verifyLoginMfaPasscode(user, application, &authForm, mfaUtil)
++			nativeTotp = nativeAttempt != nil && centerAdminTotpVerified
+ 			err = verifyErr
+ 			if err == nil && managedAccess(application) && !c.finishAppVerification(application, user, authForm.EnableMfaRemember) {
+ 				c.ResponseError("验证已过期，请重新登录")
+@@ -1893,6 +1917,7 @@ func (c *ApiController) Login() {
+ 
+ 		offer, offered := c.pendingWorkbenchEnrollment(application, user, &authForm, wechat)
+ 		resp = c.handleLoggedInWithWechat(application, user, &authForm, wechat, object.WorkbenchProof{})
++		c.finishNativeAdmin(nativeAttempt, application, user, resp, nativeTotp)
+ 		c.finishWorkbenchEnrollment(offer, offered, resp)
+ 		c.idcBindingFinish(user, application, authForm.Passcode != "" && authForm.MfaType == object.TotpType, resp)
+ 		c.DelSession("idcBindingForceTotp")
+diff --git a/controllers/base.go b/controllers/base.go
+index f489603..1e78704 100644
+--- a/controllers/base.go
++++ b/controllers/base.go
+@@ -242,6 +242,8 @@ func (c *ApiController) clearTenantManagementAuth() {
+ }
+ 
+ func (c *ApiController) clearCenterAdminStrongAuth() {
++	c.DelSession(nativeAdminAttemptKey)
++	c.DelSession(nativeAdminSessionKey)
+ 	c.DelSession(object.CenterAdminStrongAuthAtSessionKey)
+ 	c.DelSession(object.CenterAdminStrongAuthSubjectSessionKey)
+ 	c.DelSession(object.CenterAdminStrongAuthOwnerSessionKey)
+@@ -289,6 +291,8 @@ func (c *ApiController) renewSessionIdForUser(userId string) {
+ 
+ // SetSessionUsername ...
+ func (c *ApiController) SetSessionUsername(user string) {
++	c.DelSession(nativeAdminSessionKey)
++	c.DelSession(nativeAdminAttemptKey)
+ 	// Any login or account switch invalidates previous tenant-management step-up.
+ 	c.clearTenantManagementAuth()
+ 	c.SetSession("username", user)
+diff --git a/controllers/idc_center_admin_strong.go b/controllers/idc_center_admin_strong.go
+index 05c5270..542643b 100644
+--- a/controllers/idc_center_admin_strong.go
++++ b/controllers/idc_center_admin_strong.go
+@@ -38,6 +38,9 @@ func verifyLoginMfaAttempt(user *object.User, application *object.Application, a
+ 
+ func (c *ApiController) verifyLoginMfaPasscode(user *object.User, application *object.Application, authForm *form.AuthForm, mfaUtil object.MfaInterface) (bool, error) {
+ 	lang := c.GetAcceptLanguage()
++	if nativeAccountLogin(application, authForm) && !c.idcBindingNeedsTotp(user, application) && c.GetSession("idcEmailForceMfa") != true {
++		return c.verifyNativeFactor(user, authForm, mfaUtil)
++	}
+ 	if managedAccess(application) {
+ 		return false, object.VerifyMfaWithLimit(user, func() error { return mfaUtil.Verify(authForm.Passcode, lang) }, lang)
+ 	}
+diff --git a/controllers/idc_managed_writes.go b/controllers/idc_managed_writes.go
+index 970f317..f603ee4 100644
+--- a/controllers/idc_managed_writes.go
++++ b/controllers/idc_managed_writes.go
+@@ -13,7 +13,11 @@ import (
+ )
+ 
+ func idcServiceRequest(request *http.Request) bool {
+-	if request == nil || request.Method != http.MethodPost {
++	return idcServiceTransport(request, http.MethodPost)
++}
++
++func idcServiceTransport(request *http.Request, method string) bool {
++	if request == nil || request.Method != method {
+ 		return false
+ 	}
+ 	host, _, err := net.SplitHostPort(request.RemoteAddr)
+diff --git a/controllers/idc_native_admin.go b/controllers/idc_native_admin.go
+new file mode 100644
+index 0000000..718ae32
+--- /dev/null
++++ b/controllers/idc_native_admin.go
+@@ -0,0 +1,202 @@
++// This observer only records already successful native login results. It
++// cannot create a session, satisfy a login factor or issue an OAuth token.
++package controllers
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"slices"
++	"time"
++
++	"github.com/casdoor/casdoor/form"
++	"github.com/casdoor/casdoor/object"
++)
++
++const (
++	nativeAdminAttemptKey = "idcNativeAdminAttempt"
++	nativeAdminSessionKey = "idcNativeAdminSession"
++)
++
++type nativeAdminAttempt struct {
++	Subject, Owner, Name, Client, Session string
++	At                                    int64
++	LocalPassword                         bool
++}
++
++type nativeAdminSession struct {
++	Auth    object.CenterAdminAuth
++	Session string
++	Strong  bool
++}
++
++// ResponseTypeLogin never runs the OIDC code policy, even when this client
++// is also a registered OIDC relying party. Business applications are separate.
++func nativeAccountLogin(app *object.Application, f *form.AuthForm) bool {
++	return !object.CenterAdminLoginEnabled() && f != nil && f.Type == ResponseTypeLogin && object.NativeCenterApplication(app)
++}
++
++func (c *ApiController) startNativeAdmin(app *object.Application, u *object.User, f *form.AuthForm, local bool) *nativeAdminAttempt {
++	if !nativeAccountLogin(app, f) || !object.CenterAdministrator(u) || f.Application != app.Name ||
++		(f.ClientId != "" && f.ClientId != app.ClientId) || (f.Organization != "" && f.Organization != u.Owner) {
++		return nil
++	}
++	id := c.Ctx.Input.CruSession.SessionID(context.Background())
++	if id == "" {
++		return nil
++	}
++	a := &nativeAdminAttempt{Subject: u.Id, Owner: u.Owner, Name: u.Name, Client: app.ClientId, Session: id, At: time.Now().Unix(), LocalPassword: local}
++	return a
++}
++
++func (c *ApiController) pendingNativeAdmin(app *object.Application, u *object.User, f *form.AuthForm) *nativeAdminAttempt {
++	current := c.startNativeAdmin(app, u, f, false)
++	raw, _ := c.GetSession(nativeAdminAttemptKey).(string)
++	var a nativeAdminAttempt
++	if current == nil || json.Unmarshal([]byte(raw), &a) != nil || a.Subject != current.Subject || a.Owner != current.Owner ||
++		a.Name != current.Name || a.Client != current.Client || a.Session != current.Session || a.At <= 0 || a.At > current.At {
++		return nil
++	}
++	return &a
++}
++
++// Casdoor v4.22.0 native MFA. Keep the organization's remember setting,
++// alternative factors, recovery, and enrollment behavior. Recording the
++// pending principal does not alter any login decision.
++func (c *ApiController) checkNativeLoginMfa(u *object.User, org *object.Organization, verificationType string, attempt *nativeAdminAttempt) bool {
++	if u.IsMfaEnabled() && !object.IsMfaRemembered(u, c.Ctx.GetCookie(object.MfaRememberCookieName)) {
++		c.setMfaUserSession(u.GetId())
++		factors := []*object.MfaProps{}
++		for _, prop := range object.GetAllMfaProps(u, true) {
++			if prop.MfaType == verificationType || !prop.Enabled {
++				continue
++			}
++			prop.MfaRememberInHours = org.MfaRememberInHours
++			factors = append(factors, prop)
++		}
++		if len(factors) > 0 {
++			if attempt != nil {
++				raw, _ := json.Marshal(attempt)
++				c.SetSession(nativeAdminAttemptKey, string(raw))
++			}
++			c.SetSession("verificationCodeType", verificationType)
++			c.Ctx.Input.CruSession.SessionRelease(context.Background(), c.Ctx.ResponseWriter)
++			c.ResponseOk(object.NextMfa, factors)
++			return true
++		}
++	}
++	return c.promptMfaSetup(u, org)
++}
++
++func (c *ApiController) finishNativeAdmin(attempt *nativeAdminAttempt, app *object.Application, u *object.User, resp *Response, totp bool) {
++	if attempt == nil || object.CenterAdminLoginEnabled() || !object.NativeCenterApplication(app) || !object.CenterAdministrator(u) ||
++		resp == nil || resp.Status != "ok" || resp.Data != u.GetId() || c.Ctx.Input.Param("sessionSignin") == "true" ||
++		attempt.Subject != u.Id || attempt.Owner != u.Owner || attempt.Name != u.Name || attempt.Client != app.ClientId {
++		return
++	}
++	c.DelSession(nativeAdminAttemptKey)
++	userID, _ := c.GetSession("username").(string)
++	id := c.Ctx.Input.CruSession.SessionID(context.Background())
++	session := c.GetSessionData()
++	at := c.getSessionAuthTime()
++	if id == "" || userID != u.GetId() || session == nil || session.ExpireTime <= at || at < attempt.At || at <= 0 {
++		return
++	}
++	actual, rev := object.CenterAdminBinding(u)
++	if rev == "" || actual.ClientId != app.ClientId {
++		return
++	}
++	record := nativeAdminSession{Session: id, Strong: totp && attempt.LocalPassword && u.TotpSecret != "" && at-attempt.At <= object.CenterAdminPasswordAttemptMaxAge,
++		Auth: object.CenterAdminAuth{Subject: u.Id, Owner: u.Owner, Name: u.Name, Application: object.NativeAdminApplication, ClientId: app.ClientId,
++			At: at, ExpiresAt: session.ExpireTime, Method: "native", PolicyRevision: rev}}
++	raw, _ := json.Marshal(record)
++	c.SetSession(nativeAdminSessionKey, string(raw))
++}
++
++func (record *nativeAdminSession) active(u *object.User, app *object.Application, id, rev string, at, expires, now int64) bool {
++	a := record.Auth
++	return !object.CenterAdminLoginEnabled() && object.CenterAdministrator(u) && object.NativeCenterApplication(app) &&
++		id != "" && record.Session == id && a.Subject == u.Id && a.Owner == u.Owner && a.Name == u.Name &&
++		a.Method == "native" && a.Application == object.NativeAdminApplication && a.ClientId == app.ClientId &&
++		rev != "" && a.PolicyRevision == rev && a.At == at && at > 0 && at <= now && a.ExpiresAt == expires && expires > now
++}
++
++func (record *nativeAdminSession) strong(u *object.User, now int64) *object.CenterAdminStrongAuth {
++	a := record.Auth
++	if !record.Strong || !object.IsCenterAdminIdentityAdmin(u) || a.At > now || now-a.At > object.CenterAdminStrongAuthMaxAge {
++		return nil
++	}
++	return &object.CenterAdminStrongAuth{At: a.At, Subject: u.Id, Owner: u.Owner, Name: u.Name, Application: a.Application, ClientId: a.ClientId, SessionId: record.Session}
++}
++
++// Check a native cookie session AND the application's live session registry.
++// Access tokens and impersonation never establish a browser login.
++func (c *ApiController) adminAuthorization(u *object.User, previous *object.CenterAdminStrongAuth) (*object.CenterAdminAuth, *object.CenterAdminStrongAuth) {
++	if !object.CenterAdministrator(u) || c.Ctx.Request.Header.Get("Authorization") != "" || c.GetSessionUsername() != u.GetId() {
++		return nil, nil
++	}
++	current, id, ok := c.tenantManagementSession()
++	if !ok || current.Id != u.Id || current.Owner != u.Owner || current.Name != u.Name {
++		return nil, nil
++	}
++	app, rev := object.CenterAdminBinding(current)
++	session := c.GetSessionData()
++	now := time.Now().Unix()
++	if rev == "" || session == nil || session.ExpireTime <= now {
++		return nil, nil
++	}
++	login, err := object.GetSingleSession(u.GetId() + "/" + app.Name)
++	if err != nil || login == nil || login.Owner != u.Owner || login.Name != u.Name || login.Application != app.Name || !slices.Contains(login.SessionId, id) {
++		return nil, nil
++	}
++	if object.CenterAdminLoginEnabled() {
++		if previous == nil || previous.Application != object.CenterAdminIdentityApplicationId ||
++			!object.CenterAdminStrongAuthActive(previous, current, app, current.TotpSecret != "", id, now) {
++			return nil, nil
++		}
++		return &object.CenterAdminAuth{Subject: u.Id, Owner: u.Owner, Name: u.Name, Application: previous.Application, ClientId: app.ClientId, At: previous.At,
++			ExpiresAt: session.ExpireTime, Method: "pwd-totp", PolicyRevision: rev}, previous
++	}
++	var record nativeAdminSession
++	raw, _ := c.GetSession(nativeAdminSessionKey).(string)
++	if json.Unmarshal([]byte(raw), &record) != nil || !record.active(current, app, id, rev, c.getSessionAuthTime(), session.ExpireTime, now) {
++		return nil, nil
++	}
++	return &record.Auth, record.strong(current, now)
++}
++
++func (c *ApiController) serviceAdminRevision(u *object.User) string {
++	if !object.CenterAdministrator(u) || c.Ctx == nil || c.Ctx.Request == nil || !idcServiceTransport(c.Ctx.Request, http.MethodGet) ||
++		c.Ctx.Request.URL.Path != "/api/get-user" || c.GetSessionUsername() != "built-in/admin" {
++		return ""
++	}
++	q := c.Ctx.Request.URL.Query()
++	if len(q["owner"]) != 1 || q.Get("owner") != u.Owner || len(q["userId"]) != 1 || q.Get("userId") != u.Id ||
++		q.Has("id") || q.Has("email") || q.Has("phone") {
++		return ""
++	}
++	actor, _, ok := c.tenantManagementSession()
++	if !ok || actor.Owner != "built-in" || actor.Name != "admin" || !actor.IsGlobalAdmin() {
++		return ""
++	}
++	_, rev := object.CenterAdminBinding(u)
++	return rev
++}
++
++// The original verifier also accepts an organization's master verification
++// code. Observe a real TOTP call separately; a master code is never strong.
++type nativeVerifiedFactor struct {
++	object.MfaInterface
++	verified bool
++}
++
++func (m *nativeVerifiedFactor) Verify(code, lang string) error {
++	err := m.MfaInterface.Verify(code, lang)
++	m.verified = err == nil
++	return err
++}
++func (c *ApiController) verifyNativeFactor(u *object.User, f *form.AuthForm, mfa object.MfaInterface) (bool, error) {
++	factor := &nativeVerifiedFactor{MfaInterface: mfa}
++	err := object.VerifyMfaWithLimit(u, func() error { return c.verifyMfaPasscode(u, factor, f.Passcode) }, c.GetAcceptLanguage())
++	return err == nil && factor.verified && f.MfaType == object.TotpType && f.RecoveryCode == "" && f.Passcode != "", err
++}
+diff --git a/controllers/idc_native_admin_test.go b/controllers/idc_native_admin_test.go
+new file mode 100644
+index 0000000..ed2583a
+--- /dev/null
++++ b/controllers/idc_native_admin_test.go
+@@ -0,0 +1,296 @@
++package controllers
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/casdoor/casdoor/form"
++	"github.com/casdoor/casdoor/object"
++	"github.com/pquerna/otp/totp"
++	"github.com/xorm-io/xorm"
++)
++
++func nativeAdminFixture() (*object.Application, *object.User) {
++	return &object.Application{Owner: "admin", Name: "app-account-center", Organization: "identity", ClientId: "native-login-test",
++			EnablePassword: true, SigninMethods: []*object.SigninMethod{{Name: "Password", Rule: "All"}}, CookieExpireInHours: 72},
++		&object.User{Owner: "identity", Name: "fixture", Id: "fixture-uuid", IsAdmin: true, Type: "normal-user", SignupApplication: "app-account-center"}
++}
++
++func TestIDCCenterAdminNativeSwitch(t *testing.T) {
++	app, u := nativeAdminFixture()
++	t.Setenv("CASDOOR_AUTH_EVIDENCE_CLIENT_IDS", app.ClientId)
++	t.Setenv("CASDOOR_SUPERCHAT_STRONG_CLIENT_IDS", app.ClientId)
++	if !object.IsSuperchatStrongClient(app.ClientId) {
++		t.Fatal("test must cover account-center with OIDC strong policy")
++	}
++	for _, mode := range []string{"", "false", "True", "1", "true ", "true"} {
++		t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", mode)
++		if nativeAccountLogin(app, &form.AuthForm{Type: "login"}) != (mode != "true") || object.CenterAdminFactorLocked(u) != (mode == "true") {
++			t.Fatal(mode)
++		}
++		if nativeAccountLogin(app, &form.AuthForm{Type: "code"}) {
++			t.Fatal("OIDC policy affected")
++		}
++		for _, other := range []*object.User{{Owner: "other", IsAdmin: true}, {Owner: "identity"}} {
++			if object.CenterAdminFactorLocked(other) || object.CenterAdministrator(other) {
++				t.Fatal("not an active identity administrator")
++			}
++		}
++	}
++}
++
++func TestIDCCenterAdminNativeSessionBinding(t *testing.T) {
++	t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", "")
++	app, u := nativeAdminFixture()
++	record := nativeAdminSession{Session: "browser", Auth: object.CenterAdminAuth{
++		Subject: u.Id, Owner: u.Owner, Name: u.Name, Application: object.NativeAdminApplication, ClientId: app.ClientId,
++		Method: "native", At: 1, ExpiresAt: 3600, PolicyRevision: "fixture"}}
++	active := func() bool { return record.active(u, app, "browser", "fixture", 1, 3600, 3000) }
++	if !active() || record.strong(u, 2) != nil {
++		t.Fatal("long native session was limited or treated as strong")
++	}
++	for _, m := range []func(){
++		func() { u.IsAdmin = false }, func() { u.IsDeleted = true }, func() { u.IsForbidden = true }, func() { u.NeedUpdatePassword = true }, func() { u.Owner = "outside" },
++		func() { u.Id = "another" }, func() { u.Name = "renamed" }, func() { app.ClientId = "other" }, func() { app.Name = "other" }, func() { app.IsShared = true },
++		func() { app.DisableSignin = true }, func() { record.Session = "other" }, func() { record.Auth.At = 2 }, func() { record.Auth.ExpiresAt = 3666 },
++		func() { record.Auth.PolicyRevision = "another" }, func() { record.Auth.Method = "pwd-totp" }, func() { record.Auth.Application = "admin/app-built-in" },
++	} {
++		old := record
++		m()
++		if active() {
++			t.Fatal("mismatched native principal accepted")
++		}
++		record = old
++		app, u = nativeAdminFixture()
++	}
++	if record.active(u, app, "browser", "fixture", 1, 3600, 3600) {
++		t.Fatal("expired session accepted")
++	}
++	u.TotpSecret = "fixture"
++	if record.strong(u, 2) != nil {
++		t.Fatal("enrolled does not prove TOTP")
++	}
++	record.Strong = true
++	if record.strong(u, 2) == nil || record.strong(u, 602) != nil {
++		t.Fatal("freshness ignored")
++	}
++}
++
++func TestIDCCenterAdminNativeSignIn(t *testing.T) {
++	// The production adapter is process-global. Keep a private fixture in a
++	// subprocess so no other controller test can inherit the test database.
++	if os.Getenv("IDC_TEST_NATIVE_ADMIN_CHILD") != "1" {
++		cmd := exec.Command(os.Args[0], "-test.run=^TestIDCCenterAdminNativeSignIn$")
++		cmd.Env = append(os.Environ(), "IDC_TEST_NATIVE_ADMIN_CHILD=1")
++		if out, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("%v: %s", err, out)
++		}
++		return
++	}
++	app, u := nativeAdminFixture()
++	dsn := "file:" + filepath.Join(t.TempDir(), "auth.sqlite")
++	for k, v := range map[string]string{"driverName": "sqlite", "dataSourceName": dsn, "dbName": "", "tableNamePrefix": "",
++		"CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED": "", "CASDOOR_AUTH_EVIDENCE_CLIENT_IDS": app.ClientId,
++		"CASDOOR_SUPERCHAT_STRONG_CLIENT_IDS": app.ClientId} {
++		t.Setenv(k, v)
++	}
++	db, err := xorm.NewEngine("sqlite", dsn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	if err = db.Sync2(new(object.Organization), new(object.Application), new(object.User), new(object.Role), new(object.Permission), new(object.Session), new(object.Token), new(object.Provider), new(object.ThirdPartyLink), new(object.Syncer), new(object.PasswordHistory), new(object.Cert)); err != nil {
++		t.Fatal(err)
++	}
++	org := &object.Organization{Owner: "admin", Name: "identity", DefaultApplication: app.Name, PasswordType: "bcrypt", PasswordSalt: "local-test", MfaRememberInHours: 8}
++	u.Password = "Synthetic-native-password-1!"
++	u.UpdateUserPassword(org)
++	if _, err = db.Insert(app, org, u); err != nil {
++		t.Fatal(err)
++	}
++	object.InitAdapter()
++	session := newTenantTestSession("native-session")
++	session.values["username"] = u.GetId()
++	target := "https://auth.example.test/api/login"
++	login := func(code string) *Response {
++		f := form.AuthForm{Type: "login", Organization: u.Owner, Application: app.Name, SigninMethod: "Password"}
++		if code == "" {
++			f.Username = u.Name
++			f.Password = "Synthetic-native-password-1!"
++		} else {
++			f.Passcode = code
++			f.MfaType = object.TotpType
++		}
++		payload, _ := json.Marshal(f)
++		c, _ := newTenantController(t, http.MethodPost, target, string(payload), tenantVerifyHeaders(), session)
++		c.Login()
++		resp, ok := c.Data["json"].(*Response)
++		if !ok || resp.Status != "ok" {
++			t.Fatalf("native sign-in failed: %+v", resp)
++		}
++		return resp
++	}
++	read := func() (*object.CenterAdminAuth, *object.CenterAdminStrongAuth) {
++		c, _ := newTenantController(t, http.MethodGet, "https://auth.example.test/api/get-account", "", nil, session)
++		return c.adminAuthorization(u, nil)
++	}
++	if login("").Data != u.GetId() {
++		t.Fatal("unbound user should use native password login")
++	}
++
++	account := func() *object.User {
++		c, _ := newTenantController(t, http.MethodGet, "https://auth.example.test/api/get-account", "", nil, session)
++		c.SetSessionToken("synthetic-account-token")
++		c.GetAccount()
++		resp, ok := c.Data["json"].(Response)
++		if !ok || resp.Status != "ok" {
++			t.Fatalf("account read failure: %T", c.Data["json"])
++		}
++		return resp.Data.(*object.User)
++	}
++	auth, strong := read()
++	if response := account(); response.CenterAdminAuth == nil || response.CenterAdminStrongAuth != nil || response.CenterAdminPolicyRevision != "" {
++		t.Fatal("native account response")
++	}
++	service := newTenantTestSession("service")
++	service.values["username"] = "built-in/admin"
++	if _, err = db.Insert(&object.User{Owner: "built-in", Name: "admin", Id: "service-fixture", IsAdmin: true}); err != nil {
++		t.Fatal(err)
++	}
++	reader := func(actor *tenantTestSession, headers map[string]string) string {
++		c, _ := newTenantController(t, http.MethodGet, "http://localhost/api/get-user?owner=identity&userId="+u.Id, "", headers, actor)
++		c.Ctx.Request.RemoteAddr = "127.0.0.1:12345"
++		c.GetUser()
++		r, ok := c.Data["json"].(*Response)
++		if !ok || r.Status != "ok" || r.Data == nil {
++			t.Fatalf("user read failed: %T", c.Data["json"])
++		}
++		user := r.Data.(*object.User)
++		if user.CenterAdminAuth != nil || user.CenterAdminStrongAuth != nil {
++			t.Fatal("session disclosure")
++		}
++		return user.CenterAdminPolicyRevision
++	}
++	if reader(service, nil) != auth.PolicyRevision || reader(service, tenantVerifyHeaders()) != "" || reader(session, nil) != "" {
++		t.Fatal("service isolation")
++	}
++	t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", "true")
++	if a, s := read(); a != nil || s != nil {
++		t.Fatal("native evidence accepted by legacy mode")
++	}
++	t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", "")
++	if auth == nil || auth.Method != "native" || auth.ExpiresAt-auth.At < 24*3600 || auth.ExpiresAt-auth.At > 24*3600+2 || strong != nil {
++		t.Fatal("missing or incorrectly elevated native evidence")
++	}
++	if session.values[object.CenterAdminStrongAuthAtSessionKey] != nil || session.values[object.TenantManagementAuthAtSessionKey] != nil {
++		t.Fatal("step-up leak")
++	}
++	key, err := totp.Generate(totp.GenerateOpts{Issuer: "example.test", AccountName: "fixture"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	u.TotpSecret = key.Secret()
++	u.PreferredMfaType = object.TotpType
++	if _, err = db.Where("id = ?", u.Id).Cols("totp_secret", "preferred_mfa_type").Update(u); err != nil {
++		t.Fatal(err)
++	}
++	if stale, _ := read(); stale != nil {
++		t.Fatal("stale factor state")
++	}
++	challenge := login("")
++	factors, ok := challenge.Data2.([]*object.MfaProps)
++	if challenge.Data != object.NextMfa || !ok || len(factors) != 1 || factors[0].MfaRememberInHours != 8 {
++		t.Fatal("lost v4.22.0 MFA choice")
++	}
++	code, err := totp.GenerateCode(key.Secret(), time.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if login(code).Data != u.GetId() {
++		t.Fatal("TOTP completion")
++	}
++	auth, strong = read()
++	if auth == nil || strong == nil || auth.At != strong.At || strong.Application != object.NativeAdminApplication {
++		t.Fatal("missing real TOTP evidence")
++	}
++	if response := account(); response.CenterAdminAuth == nil || response.CenterAdminStrongAuth == nil || response.CenterAdminPolicyRevision != "" {
++		t.Fatal("native TOTP account response")
++	}
++	session.values["impersonateUser"] = "test"
++	if a, s := read(); a != nil || s != nil {
++		t.Fatal("impersonation accepted")
++	}
++	delete(session.values, "impersonateUser")
++	// A remembered native session may sign in without a fresh code, but
++	// cannot keep a previous password + TOTP proof.
++	if _, err = db.Insert(&object.Cert{Owner: "admin", Name: "cert-built-in", PrivateKey: "synthetic-fixture"}); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
++	u.MfaRememberDeadline = deadline
++	if _, err = db.Where("id = ?", u.Id).Cols("mfa_remember_deadline").Update(u); err != nil {
++		t.Fatal(err)
++	}
++	token, err := object.GetMfaRememberToken(u, deadline)
++	if err != nil {
++		t.Fatal(err)
++	}
++	remembered, _ := newTenantController(t, http.MethodPost, target, "", tenantVerifyHeaders(), session)
++	remembered.Ctx.Request.AddCookie(&http.Cookie{Name: object.MfaRememberCookieName, Value: token})
++	remembered.Ctx.Input.RequestBody, _ = json.Marshal(form.AuthForm{Type: "login", Organization: u.Owner, Application: app.Name, SigninMethod: "Password", Username: u.Name, Password: "Synthetic-native-password-1!"})
++	remembered.Login()
++	if r, ok := remembered.Data["json"].(*Response); !ok || r.Data != u.GetId() {
++		t.Fatal("native remember cookie ignored")
++	}
++	if a, s := read(); a == nil || s != nil {
++		t.Fatal("remembered cookie mistaken for fresh TOTP")
++	}
++
++	if _, err = db.Insert(&object.Organization{Owner: "admin", Name: "built-in"}, &object.Application{Owner: "admin", Name: "app-built-in", Organization: "built-in", EnablePassword: true, ClientId: "admin-fixture"}); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", "true")
++	removal := func() string {
++		c, _ := newTenantController(t, http.MethodPost, "https://auth.example.test/api/delete-mfa", "", tenantVerifyHeaders(), session)
++		c.Ctx.Request.Form = map[string][]string{"owner": {u.Owner}, "name": {u.Name}}
++		c.DeleteMfa()
++		return c.Data["json"].(*Response).Status
++	}
++	if removal() != "error" {
++		t.Fatal("mandatory mode allowed MFA removal")
++	}
++	target += "?idcCenterAdmin=1"
++	if login("").Data != object.NextMfa {
++		t.Fatal("legacy ceremony missing TOTP")
++	}
++	code, err = totp.GenerateCode(key.Secret(), time.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if login(code).Data != u.GetId() {
++		t.Fatal("legacy TOTP completion")
++	}
++	if response := account(); response.CenterAdminAuth == nil || response.CenterAdminAuth.Method != "pwd-totp" || response.CenterAdminStrongAuth == nil ||
++		response.CenterAdminAuth.Application != object.CenterAdminIdentityApplicationId || reader(service, nil) != response.CenterAdminAuth.PolicyRevision {
++		t.Fatal("legacy identity binding")
++	}
++	t.Setenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED", "")
++	if removal() != "ok" {
++		t.Fatal("native MFA settings locked")
++	}
++	target = "https://auth.example.test/api/login"
++	if login("").Data != u.GetId() {
++		t.Fatal("native login after optional MFA removal")
++	}
++	if _, err = db.Where("id = ?", u.Id).Cols("is_admin").Update(&object.User{IsAdmin: false}); err != nil {
++		t.Fatal(err)
++	}
++	if a, s := read(); a != nil || s != nil {
++		t.Fatal("demotion ignored")
++	}
++}
+diff --git a/controllers/mfa.go b/controllers/mfa.go
+index 1d2ab28..a7140a6 100644
+--- a/controllers/mfa.go
++++ b/controllers/mfa.go
+@@ -339,6 +339,10 @@ func (c *ApiController) DeleteMfa() {
+ 		return
+ 	}
+ 
++	if object.CenterAdminFactorLocked(user) {
++		c.ResponseError("Administrator MFA is required")
++		return
++	}
+ 	err = object.DisabledMultiFactorAuth(user)
+ 	if err != nil {
+ 		c.ResponseError(err.Error())
+diff --git a/controllers/organization.go b/controllers/organization.go
+index 2930cd2..04959a7 100644
+--- a/controllers/organization.go
++++ b/controllers/organization.go
+@@ -242,6 +242,10 @@ func (c *ApiController) GetDefaultApplication() {
+ 	}
+ 
+ 	application = object.GetMaskedApplication(application, userId)
++	if id == "admin/"+object.CenterAdminIdentityOrganization {
++		c.ResponseOk(application, map[string]bool{"idcCenterAdminLoginEnabled": object.CenterAdminLoginEnabled()})
++		return
++	}
+ 	c.ResponseOk(application)
+ }
+ 
+diff --git a/controllers/user.go b/controllers/user.go
+index 8d14f6a..6ac1b3e 100644
+--- a/controllers/user.go
++++ b/controllers/user.go
+@@ -350,6 +350,7 @@ func (c *ApiController) GetUser() {
+ 		return
+ 	}
+ 
++	adminRevision := c.serviceAdminRevision(user)
+ 	user.MultiFactorAuths = object.GetAllMfaProps(user, true)
+ 
+ 	err = object.ExtendUserWithRolesAndPermissions(user)
+@@ -378,6 +379,11 @@ func (c *ApiController) GetUser() {
+ 		}
+ 	}
+ 
++	if user != nil && adminRevision != "" {
++		copyUser := *user
++		copyUser.CenterAdminPolicyRevision = adminRevision
++		user = &copyUser
++	}
+ 	c.ResponseOk(user)
+ }
+ 
+@@ -515,6 +521,16 @@ func (c *ApiController) UpdateUser() {
+ 		}
+ 	}
+ 
++	if object.CenterAdminFactorLocked(oldUser) {
++		for _, column := range columns {
++			switch strings.ToLower(strings.ReplaceAll(strings.TrimSpace(column), "_", "")) {
++			case "totpsecret", "preferredmfatype":
++				c.ResponseError("Administrator MFA is required")
++				return
++			}
++		}
++	}
++
+ 	// An authenticator must never disappear through a partial profile write:
+ 	// clearing totp_secret while the preferred factor stays "app" leaves the
+ 	// account unable to complete MFA. Explicit removal uses the MFA flow, which
+diff --git a/object/idc_native_admin.go b/object/idc_native_admin.go
+new file mode 100644
+index 0000000..6f07eca
+--- /dev/null
++++ b/object/idc_native_admin.go
+@@ -0,0 +1,90 @@
++// Native Casdoor sessions may attest existing center administrators. No
++// policy is stored, no user is promoted and no extra factor is requested.
++package object
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"os"
++	"strings"
++)
++
++const NativeAdminApplication = "admin/app-account-center"
++
++// Only an explicit deployment setting can enable the legacy ceremony.
++func CenterAdminLoginEnabled() bool {
++	return os.Getenv("CASDOOR_IDC_CENTER_ADMIN_LOGIN_ENABLED") == "true"
++}
++
++func CenterAdminFactorLocked(u *User) bool {
++	return CenterAdminLoginEnabled() && u != nil && u.Owner == CenterAdminIdentityOrganization && u.IsAdmin
++}
++
++func NativeCenterApplication(app *Application) bool {
++	return app != nil && app.Owner == "admin" && app.Name == "app-account-center" && app.ClientId != "" &&
++		app.Organization == CenterAdminIdentityOrganization && !app.DisableSignin && !app.IsShared && !ManagedAccessClient(app.ClientId)
++}
++
++func CenterAdministrator(u *User) bool {
++	return u != nil && u.Owner == CenterAdminIdentityOrganization && u.Name != "" && !strings.Contains(u.Name, "/") &&
++		u.Id != "" && u.IsAdmin && !u.IsForbidden && !u.IsDeleted && !u.NeedUpdatePassword
++}
++
++// CenterAdminAuth is separate from CenterAdminStrongAuth. A native login
++// says nothing about the factors used. Expiry comes from the session itself.
++type CenterAdminAuth struct {
++	Subject        string `json:"subject"`
++	Owner          string `json:"owner"`
++	Name           string `json:"name"`
++	Application    string `json:"application"`
++	ClientId       string `json:"clientId"`
++	At             int64  `json:"at"`
++	ExpiresAt      int64  `json:"expiresAt"`
++	Method         string `json:"method"`
++	PolicyRevision string `json:"policyRevision"`
++}
++
++// Resolve both the client and the organization independently of the request.
++// Only a non-secret digest is returned to the authenticated internal reader.
++func CenterAdminBinding(u *User) (*Application, string) {
++	if !CenterAdministrator(u) {
++		return nil, ""
++	}
++	org, err := GetCenterAdminIdentityOrganization()
++	if err != nil {
++		return nil, ""
++	}
++	var app *Application
++	if CenterAdminLoginEnabled() {
++		app, err = GetCenterAdminLoginApplication()
++	} else {
++		app, err = GetApplication(NativeAdminApplication)
++	}
++	if err != nil {
++		return nil, ""
++	}
++	return app, adminPolicyRevision(u, org, app, CenterAdminLoginEnabled())
++}
++
++func adminPolicyRevision(u *User, org *Organization, app *Application, legacy bool) string {
++	if !CenterAdministrator(u) || org == nil || org.Owner != "admin" || org.Name != u.Owner || org.DisableSignin ||
++		app == nil || app.ClientId == "" || app.DisableSignin || app.IsShared {
++		return ""
++	}
++	if legacy {
++		if !IsCenterAdminApplication(app) || !IsCenterAdminIdentityAdmin(u) {
++			return ""
++		}
++	} else if !NativeCenterApplication(app) || org.DefaultApplication != app.Name {
++		return ""
++	}
++	raw, err := json.Marshal([]any{"center-admin/session/v1", legacy, app.Owner, app.Name, app.ClientId, org.DefaultApplication,
++		u.Owner, u.Id, u.Name, u.LastChangePasswordTime, u.TotpSecret != "", u.PreferredMfaType, u.MfaPhoneEnabled, u.MfaEmailEnabled,
++		u.MfaRadiusEnabled, u.MfaPushEnabled, u.MfaItems, org.MfaItems, org.MfaRememberInHours, app.CookieExpireInHours})
++	if err != nil {
++		return ""
++	}
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
+diff --git a/object/user.go b/object/user.go
+index 65555b2..c177691 100644
+--- a/object/user.go
++++ b/object/user.go
+@@ -225,6 +225,8 @@ type User struct {
+ 	MfaPushReceiver     string                `xorm:"varchar(100)" json:"mfaPushReceiver"`
+ 	MfaPushProvider     string                `xorm:"varchar(100)" json:"mfaPushProvider"`
+ 	MultiFactorAuths    []*MfaProps           `xorm:"-" json:"multiFactorAuths,omitempty"`
++	CenterAdminAuth *CenterAdminAuth `xorm:"-" json:"idcCenterAdminAuth,omitempty"`
++	CenterAdminPolicyRevision string `xorm:"-" json:"idcCenterAdminPolicyRevision,omitempty"`
+ 	CenterAdminStrongAuth *CenterAdminStrongAuth `xorm:"-" json:"idcCenterAdminStrongAuth,omitempty"`
+ 	TenantManagementAuth *TenantManagementAuth `xorm:"-" json:"idcTenantManagementAuth,omitempty"`
+ 	Invitation          string                `xorm:"varchar(100) index" json:"invitation"`

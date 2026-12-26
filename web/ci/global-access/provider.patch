@@ -1,0 +1,358 @@
+diff --git a/controllers/idc_managed_writes.go b/controllers/idc_managed_writes.go
+new file mode 100644
+index 0000000..970f317
+--- /dev/null
++++ b/controllers/idc_managed_writes.go
+@@ -0,0 +1,67 @@
++// The existing provider gate verifies signed, single-use writes and removes
++// its proof before forwarding to Casdoor. Require the dedicated server
++// session as a second check. Neither browser administration nor an actor
++// header nor a local peer is by itself a provider identity.
++package controllers
++
++import (
++	"net"
++	"net/http"
++	"strings"
++
++	"github.com/casdoor/casdoor/object"
++)
++
++func idcServiceRequest(request *http.Request) bool {
++	if request == nil || request.Method != http.MethodPost {
++		return false
++	}
++	host, _, err := net.SplitHostPort(request.RemoteAddr)
++	if err != nil || !net.ParseIP(host).IsLoopback() {
++		return false
++	}
++	for _, h := range []string{"Origin", "Referer", "Sec-Fetch-Site", "Authorization", "Forwarded", "X-Forwarded-For", "X-Real-IP", "X-Actor-Token", "X-Actor-Subject"} {
++		if len(request.Header.Values(h)) != 0 {
++			return false
++		}
++	}
++	return true
++}
++
++func (c *ApiController) idcServiceActor() bool {
++	if c.Ctx == nil || c.Ctx.Input == nil || !idcServiceRequest(c.Ctx.Request) ||
++		c.GetSessionUsername() != "built-in/admin" {
++		return false
++	}
++	user, _, ok := c.tenantManagementSession()
++	return ok && user.Owner == "built-in" && user.Name == "admin" && user.IsGlobalAdmin()
++}
++
++func (c *ApiController) idcWritePermitted(managed bool) bool {
++	if !managed || c.idcServiceActor() {
++		return true
++	}
++	c.ResponseError(c.T("auth:Unauthorized operation"))
++	return false
++}
++
++func (c *ApiController) idcWriteTarget(id string) bool {
++	owner, name, ok := strings.Cut(id, "/")
++	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
++		c.ResponseError(c.T("auth:Unauthorized operation"))
++		return false
++	}
++	return c.idcWritePermitted(object.IDCManagedRecord(owner, name, "", nil))
++}
++
++func (c *ApiController) idcRoleWrite(role *object.Role) bool {
++	return c.idcWritePermitted(object.IDCManagedRecord(role.Owner, role.Name, role.Description, role.Roles))
++}
++
++func (c *ApiController) idcPermissionWrite(permission *object.Permission) bool {
++	if permission == nil {
++		c.ResponseError(c.T("auth:Unauthorized operation"))
++		return false
++	}
++	return c.idcWritePermitted(object.IDCManagedRecord(permission.Owner, permission.Name, permission.Description, permission.Roles))
++}
+diff --git a/controllers/idc_managed_writes_test.go b/controllers/idc_managed_writes_test.go
+new file mode 100644
+index 0000000..0ce3a13
+--- /dev/null
++++ b/controllers/idc_managed_writes_test.go
+@@ -0,0 +1,95 @@
++package controllers
++
++import (
++	"github.com/casdoor/casdoor/object"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestIdentityWriteGuard(t *testing.T) {
++	for _, tc := range []struct {
++		owner, name, description string
++		roles                    []string
++		managed                  bool
++	}{
++		{"identity", "legacy", "", nil, true},
++		{"IDENTITY", "legacy", "", nil, true},
++		{"org", "sdk.product.ctx.role", "", nil, true},
++		{"org", "support", `{"identitySdk":{}}`, nil, true},
++		{"org", "support", "", []string{"identity/legacy"}, true},
++		{"org", "support", "", []string{"org/sdk.product.ctx.role"}, true},
++		{"org", "support", "", []string{"other/assistant"}, false},
++	} {
++		if got := object.IDCManagedRecord(tc.owner, tc.name, tc.description, tc.roles); got != tc.managed {
++			t.Fatalf("unexpected record classification: %v", tc)
++		}
++	}
++	req := httptest.NewRequest("POST", "/api/add-role", nil)
++	if idcServiceRequest(req) {
++		t.Fatal("non-local request")
++	}
++	req.RemoteAddr = "127.0.0.1:51732"
++	if !idcServiceRequest(req) {
++		t.Fatal("internal transport denied")
++	}
++	for _, header := range []string{"Origin", "Authorization", "Sec-Fetch-Site", "X-Forwarded-For", "X-Actor-Subject"} {
++		req.Header.Set(header, "fixture")
++		if idcServiceRequest(req) {
++			t.Fatalf("untrusted header %s accepted", header)
++		}
++		req.Header.Del(header)
++	}
++}
++
++func TestIdentityWriteBeforeDatabase(t *testing.T) {
++	for _, tc := range []struct {
++		name, route, body string
++		action            func(*ApiController)
++	}{
++		{"delete managed", "/api/delete-role", `{"owner":"identity","name":"legacy"}`, (*ApiController).DeleteRole},
++		{"rename managed", "/api/update-role?id=identity%2Frole", `{"owner":"other","name":"reader"}`, (*ApiController).UpdateRole},
++		{"columns", "/api/update-role?id=identity%2Frole&columns=users", `{"users":[]}`, (*ApiController).UpdateRole},
++		{"change target", "/api/update-role?id=other%2Freader", `{"owner":"identity","name":"reader"}`, (*ApiController).UpdateRole},
++		{"add nested", "/api/add-role", `{"owner":"other","name":"legacy","roles":["identity/staff"]}`, (*ApiController).AddRole},
++		{"batch", "/api/update-permissions", `[{"owner":"other","name":"open"},{"owner":"identity","name":"managed"}]`, (*ApiController).UpdatePermissions},
++		{"permission", "/api/add-permission", `{"owner":"other","roles":["identity/manager"]}`, (*ApiController).AddPermission},
++		{"permission update", "/api/update-permission?id=identity%2Frole", `{"owner":"other"}`, (*ApiController).UpdatePermission},
++		{"permission delete", "/api/delete-permission", `{"owner":"identity","name":"reader"}`, (*ApiController).DeletePermission},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := newTenantTestSession("admin-session")
++			s.values["username"] = "identity/admin"
++			c, r := newTenantController(t, "POST", tc.route, tc.body, nil, s)
++			c.Ctx.Request.RemoteAddr = "127.0.0.1:31415"
++			tc.action(c)
++			if r.Body.Len() == 0 {
++				t.Fatalf("missing denial")
++			}
++		})
++	}
++}
++func TestIdentityWriteServiceSession(t *testing.T) {
++	for _, tc := range []struct{ name, username, current, as string }{
++		{"ordinary administrator", "identity/admin", "identity/admin", ""},
++		{"application", "app/app-built-in", "app/app-built-in", ""},
++		{"wrong built-in user", "built-in/another", "built-in/another", ""},
++		{"actor switch", "built-in/admin", "identity/agent", ""},
++		{"impersonation", "built-in/admin", "built-in/admin", "identity/agent"},
++		{"without actual session", "", "built-in/admin", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := newTenantTestSession("fixture")
++			s.values["username"] = tc.username
++			s.values["impersonateUser"] = tc.as
++			c, _ := newTenantController(t, "POST", "/api/update-role", "{}", nil, s)
++			c.Ctx.Input.SetData("currentUserId", tc.current)
++			c.Ctx.Request.RemoteAddr = "127.0.0.1:31337"
++			if c.idcServiceActor() {
++				t.Fatal("untrusted session mistaken for service")
++			}
++			if !c.idcRoleWrite(&object.Role{Owner: "another", Name: "normal"}) {
++				t.Fatal("native role denied")
++			}
++		})
++	}
++}
+diff --git a/controllers/permission.go b/controllers/permission.go
+index 2d21826..e5c3280 100644
+--- a/controllers/permission.go
++++ b/controllers/permission.go
+@@ -148,6 +148,9 @@ func (c *ApiController) GetPermission() {
+ // @router /update-permission [post]
+ func (c *ApiController) UpdatePermission() {
+ 	id := c.Ctx.Input.Query("id")
++	if !c.idcWriteTarget(id) {
++		return
++	}
+ 	columnsStr := c.Ctx.Input.Query("columns")
+ 
+ 	var permission object.Permission
+@@ -177,6 +180,9 @@ func (c *ApiController) UpdatePermission() {
+ 		}
+ 	}
+ 
++	if !c.idcPermissionWrite(&permission) {
++		return
++	}
+ 	c.Data["json"] = wrapActionResponse(object.UpdatePermission(id, &permission))
+ 	c.ServeJSON()
+ }
+@@ -196,6 +202,11 @@ func (c *ApiController) UpdatePermissions() {
+ 		return
+ 	}
+ 
++	for _, permission := range permissions {
++		if !c.idcPermissionWrite(permission) {
++			return
++		}
++	}
+ 	c.Data["json"] = wrapActionResponse(object.UpdatePermissions(permissions))
+ 	c.ServeJSON()
+ }
+@@ -215,6 +226,9 @@ func (c *ApiController) AddPermission() {
+ 		return
+ 	}
+ 
++	if !c.idcPermissionWrite(&permission) {
++		return
++	}
+ 	c.Data["json"] = wrapActionResponse(object.AddPermissionWithCheck(&permission))
+ 	c.ServeJSON()
+ }
+@@ -234,6 +248,9 @@ func (c *ApiController) DeletePermission() {
+ 		return
+ 	}
+ 
++	if !c.idcPermissionWrite(&permission) {
++		return
++	}
+ 	c.Data["json"] = wrapActionResponse(object.DeletePermission(&permission))
+ 	c.ServeJSON()
+ }
+diff --git a/controllers/role.go b/controllers/role.go
+index d86d2de..bb038d8 100644
+--- a/controllers/role.go
++++ b/controllers/role.go
+@@ -104,6 +104,9 @@ func (c *ApiController) GetRole() {
+ // @router /update-role [post]
+ func (c *ApiController) UpdateRole() {
+ 	id := c.Ctx.Input.Query("id")
++	if !c.idcWriteTarget(id) {
++		return
++	}
+ 	columnsStr := c.Ctx.Input.Query("columns")
+ 
+ 	var role object.Role
+@@ -133,6 +136,9 @@ func (c *ApiController) UpdateRole() {
+ 		}
+ 	}
+ 
++	if !c.idcRoleWrite(&role) {
++		return
++	}
+ 	c.Data["json"] = wrapActionResponse(object.UpdateRole(id, &role, c.IsGlobalAdmin(), c.GetAcceptLanguage()))
+ 	c.ServeJSON()
+ }
+@@ -152,10 +158,9 @@ func (c *ApiController) AddRole() {
+ 		return
+ 	}
+ 
+-	if !c.requireOrganizationPermission(role.Owner) {
++	if !c.idcRoleWrite(&role) || !c.requireOrganizationPermission(role.Owner) {
+ 		return
+ 	}
+-
+ 	c.Data["json"] = wrapActionResponse(object.AddRole(&role))
+ 	c.ServeJSON()
+ }
+@@ -175,6 +180,9 @@ func (c *ApiController) DeleteRole() {
+ 		return
+ 	}
+ 
++	if !c.idcRoleWrite(&role) {
++		return
++	}
+ 	c.Data["json"] = wrapActionResponse(object.DeleteRole(&role))
+ 	c.ServeJSON()
+ }
+diff --git a/controllers/user.go b/controllers/user.go
+index 842969f..8d14f6a 100644
+--- a/controllers/user.go
++++ b/controllers/user.go
+@@ -487,6 +487,13 @@ func (c *ApiController) UpdateUser() {
+ 		user.Name = strings.ToLower(user.Name)
+ 	}
+ 
++	// Changing the identity name rewrites role memberships via userChangeTrigger.
++	if (object.IDCIdentityOwner(oldUser.Owner) || object.IDCIdentityOwner(user.Owner)) &&
++		(oldUser.Name != user.Name || oldUser.Owner != user.Owner || (user.Id != "" && oldUser.Id != user.Id)) &&
++		!c.idcWritePermitted(true) {
++		return
++	}
++
+ 	isAdmin := c.IsAdmin()
+ 	allowDisplayNameEmpty := c.Ctx.Input.Query("allowEmpty") != ""
+ 	if pass, err := object.CheckPermissionForUpdateUser(oldUser, &user, isAdmin, allowDisplayNameEmpty, c.GetAcceptLanguage()); !pass {
+diff --git a/object/idc_managed_writes.go b/object/idc_managed_writes.go
+new file mode 100644
+index 0000000..a90e645
+--- /dev/null
++++ b/object/idc_managed_writes.go
+@@ -0,0 +1,30 @@
++// Guard both the old and proposed record and every role reference. The role
++// policy includes historical names as well as sdk.*. Only the delegation
++// service has the current catalogue, so the identity namespace is reserved
++// even if a record is missing its metadata or has been disabled.
++package object
++
++import "strings"
++
++func IDCIdentityOwner(owner string) bool {
++	return strings.EqualFold(strings.TrimSpace(owner), "identity")
++}
++
++func IDCManagedRecord(owner, name, description string, roles []string) bool {
++	if IDCIdentityOwner(owner) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "sdk.") ||
++		strings.Contains(strings.ToLower(description), `"identitysdk"`) {
++		return true
++	}
++	for _, ref := range roles {
++		org, role, ok := strings.Cut(strings.TrimSpace(ref), "/")
++		if !ok {
++			role = org
++		} else if IDCIdentityOwner(org) {
++			return true
++		}
++		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(role)), "sdk.") {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/object/permission_upload.go b/object/permission_upload.go
+index 676fb53..9e1b30d 100644
+--- a/object/permission_upload.go
++++ b/object/permission_upload.go
+@@ -73,6 +73,9 @@ func UploadPermissions(path string, organization string, lang string) (bool, err
+ 		if err != nil {
+ 			return false, err
+ 		}
++		if IDCManagedRecord(permission.Owner, permission.Name, permission.Description, permission.Roles) {
++			return false, fmt.Errorf("managed records cannot be imported")
++		}
+ 	}
+ 
+ 	oldPermissionMap, err := getPermissionMap(uploadedPermissions)
+diff --git a/object/role_upload.go b/object/role_upload.go
+index eff44cf..5ef11ff 100644
+--- a/object/role_upload.go
++++ b/object/role_upload.go
+@@ -71,6 +71,9 @@ func UploadRoles(path string, organization string, lang string) (bool, error) {
+ 		if err != nil {
+ 			return false, err
+ 		}
++		if IDCManagedRecord(role.Owner, role.Name, role.Description, role.Roles) {
++			return false, fmt.Errorf("managed records cannot be imported")
++		}
+ 	}
+ 
+ 	oldRoleMap, err := getRoleMap(uploadedRoles)
